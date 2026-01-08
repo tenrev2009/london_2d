@@ -1,0 +1,228 @@
+# sub_component_mover.rb
+# Version 2.0 : Déplacement géométrique avec ANTI-COLLISION 3D et Feedback temps réel
+
+require 'sketchup.rb'
+require 'extensions.rb'
+
+module London_2D
+  PLUGIN_ID = 'London_2D.quick_move_sub_transform'
+
+  unless file_loaded?(PLUGIN_ID)
+    class QuickMoveSubTool
+      
+      # Regex pour identifier les objets considérés comme obstacles
+      OBSTACLE_REGEX = /bac|BACS-df|tab|tablette|multi_composant/i
+      
+      # Définition sécurisée de la touche Control si absente
+      MK_CONTROL = 8 unless defined?(MK_CONTROL)
+
+      def initialize
+        @hovered_instance = nil
+        @hovered_transformation = nil
+        @collision_state = false # true si collision détectée
+        @move_direction = :up    # :up ou :down
+        
+        # Curseurs (facultatif, utilise les défauts du système sinon)
+        @cursor_move = 0
+        @cursor_stop = 0
+      end
+
+      def activate
+        Sketchup.set_status_text('Clic: Monter | Ctrl+Clic: Descendre')
+      end
+
+      def deactivate(view)
+        Sketchup.set_status_text('')
+        view.invalidate if view
+      end
+
+      # L'observateur principal : surveille la souris et la touche CTRL
+      def onMouseMove(flags, x, y, view)
+        # 1. Détection de la direction demandée (Ctrl appuyé = Descendre)
+        is_ctrl = (flags & MK_CONTROL) != 0
+        new_direction = is_ctrl ? :down : :up
+        
+        # Si la direction change (on appuie/relâche Ctrl sans bouger la souris), on doit re-vérifier
+        direction_changed = (@move_direction != new_direction)
+        @move_direction = new_direction
+
+        # 2. Picking de l'objet
+        ph = view.pick_helper
+        ph.do_pick(x, y, 10)
+        path = ph.path_at(0)
+        inst = nil; inst_path_index = -1
+        
+        if path
+          path.reverse_each.with_index do |entity, i|
+            if (entity.is_a?(Sketchup::ComponentInstance) || entity.is_a?(Sketchup::Group)) && entity.parent.is_a?(Sketchup::ComponentDefinition)
+              if (entity.definition.name || '') =~ OBSTACLE_REGEX
+                inst = entity; inst_path_index = path.length - 1 - i; break
+              end
+            end
+          end
+        end
+
+        # 3. Logique de mise à jour et détection de collision
+        if inst && inst.valid?
+          # Si on change d'objet OU de direction, on recalcule la collision
+          if @hovered_instance != inst || direction_changed
+            @hovered_instance = inst
+            @hovered_transformation = ph.transformation_at(inst_path_index)
+            check_collision_prediction
+          end
+        else
+          @hovered_instance = nil
+          @collision_state = false
+        end
+        
+        view.invalidate
+      end
+
+      # Dessin conditionnel : Bleu si OK, Rouge si Collision
+      def draw(view)
+        return unless @hovered_instance && @hovered_instance.valid? && @hovered_transformation
+        
+        view.line_width = 3
+        # Couleur dynamique selon l'état de collision
+        view.drawing_color = @collision_state ? 'red' : 'blue'
+        
+        local_bounds = @hovered_instance.definition.bounds
+        corners = (0..7).map { |i| local_bounds.corner(i) }
+        world_corners = corners.map { |pt| pt.transform(@hovered_transformation) }
+        
+        view.draw(GL_LINE_LOOP, world_corners[0], world_corners[1], world_corners[3], world_corners[2])
+        view.draw(GL_LINE_LOOP, world_corners[4], world_corners[5], world_corners[7], world_corners[6])
+        view.draw(GL_LINES, world_corners[0], world_corners[4], world_corners[1], world_corners[5], world_corners[2], world_corners[6], world_corners[3], world_corners[7])
+      end
+
+      def onLButtonDown(flags, x, y, view)
+        return unless @hovered_instance && @hovered_instance.valid?
+
+        # Si collision détectée (observée en amont), on bloque l'action
+        if @collision_state
+          UI.beep
+          return
+        end
+
+        model = view.model
+        model.start_operation('Move Sub-Component', true)
+        
+        begin
+          vector = get_move_vector
+          transformation = Geom::Transformation.translation(vector)
+          @hovered_instance.transform!(transformation)
+          
+          # Mise à jour visuelle immédiate du cadre rouge/bleu pour qu'il suive l'objet
+          @hovered_transformation = @hovered_transformation * transformation
+          
+          # On revérifie la collision post-mouvement pour la prochaine action (ex: double clic rapide)
+          check_collision_prediction
+          
+          model.commit_operation
+        rescue => e
+          puts "Erreur: #{e.message}"
+          model.abort_operation
+        end
+        
+        view.invalidate
+      end
+
+      private
+
+      def get_move_vector
+        dist = 2.5.cm
+        z_val = (@move_direction == :down) ? -dist : dist
+        Geom::Vector3d.new(0, 0, z_val)
+      end
+
+      # --- Moteur de détection de collision 3D ---
+      def check_collision_prediction
+        unless @hovered_instance && @hovered_instance.valid?
+          @collision_state = false
+          return
+        end
+
+        parent = @hovered_instance.parent
+        unless parent.is_a?(Sketchup::ComponentDefinition)
+          @collision_state = false
+          return
+        end
+
+        # 1. Calculer la BoundingBox FUTURE de l'objet en mouvement
+        # On travaille dans le repère local du parent
+        move_vec = get_move_vector
+        current_trans = @hovered_instance.transformation
+        future_trans = current_trans * Geom::Transformation.translation(move_vec)
+        
+        future_bbox = get_bbox_in_parent(@hovered_instance.definition, future_trans)
+
+        # 2. Vérifier l'intersection avec tous les voisins (siblings)
+        has_collision = false
+        tolerance = 0.05.cm # Petite tolérance pour éviter les faux positifs au contact exact
+
+        parent.entities.grep(Sketchup::ComponentInstance).each do |sibling|
+          next if sibling == @hovered_instance
+          next unless (sibling.definition.name || '') =~ OBSTACLE_REGEX
+
+          # Optimisation : Si les boites englobantes brutes (center/radius) sont loin, on zappe
+          # (Pas implémenté ici pour rester simple, mais utile si énormément d'objets)
+
+          sibling_bbox = get_bbox_in_parent(sibling.definition, sibling.transformation)
+
+          # Test d'intersection 3D avec tolérance (réduction légère de la box testée)
+          if intersect_with_tolerance?(future_bbox, sibling_bbox, tolerance)
+            has_collision = true
+            # puts "Collision détectée avec #{sibling.definition.name}"
+            break
+          end
+        end
+
+        @collision_state = has_collision
+        
+        # Feedback texte
+        if @collision_state
+          Sketchup.set_status_text("MOUVEMENT BLOQUÉ : Collision détectée.")
+        else
+          Sketchup.set_status_text(@move_direction == :up ? "Clic: Monter (Libre)" : "Clic: Descendre (Libre)")
+        end
+      end
+
+      # Construit une Geom::BoundingBox alignée sur le parent pour une définition transformée
+      def get_bbox_in_parent(definition, transformation)
+        bbox = Geom::BoundingBox.new
+        # On prend les 8 coins locaux et on les transforme
+        (0..7).each do |i|
+          pt = definition.bounds.corner(i)
+          bbox.add(pt.transform(transformation))
+        end
+        bbox
+      end
+
+      # Vérifie l'intersection 3D en appliquant une marge négative pour permettre le contact
+      def intersect_with_tolerance?(bbox_a, bbox_b, tol)
+        # On vérifie si les intervalles se chevauchent sur les 3 axes
+        # Box A
+        min_a, max_a = bbox_a.min, bbox_a.max
+        # Box B
+        min_b, max_b = bbox_b.min, bbox_b.max
+
+        overlap_x = (min_a.x < max_b.x - tol) && (max_a.x > min_b.x + tol)
+        overlap_y = (min_a.y < max_b.y - tol) && (max_a.y > min_b.y + tol)
+        overlap_z = (min_a.z < max_b.z - tol) && (max_a.z > min_b.z + tol)
+
+        overlap_x && overlap_y && overlap_z
+      end
+
+    end
+
+    # --- Barre d'outils ---
+    cmd = UI::Command.new("Déplacement Géométrique") { Sketchup.active_model.select_tool(QuickMoveSubTool.new) }
+    cmd.tooltip = "Déplacer un sous-composant en Z (Clic/Ctrl+Clic)"
+    cmd.status_bar_text = "Clic pour monter, Ctrl+Clic pour descendre."
+    icon_folder = File.join(File.dirname(__FILE__), 'icons')
+    icon_path = File.join(icon_folder, 'move_sub.png')
+    if File.exist?(icon_path); cmd.small_icon = icon_path; cmd.large_icon = icon_path; end
+    toolbar = UI::Toolbar.new("London_2D"); toolbar.add_item(cmd); toolbar.restore
+    file_loaded(PLUGIN_ID)
+  end
+end

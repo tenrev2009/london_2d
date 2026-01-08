@@ -32,7 +32,7 @@ module London_2D
         if path
           path.reverse_each.with_index do |entity, i|
             if (entity.is_a?(Sketchup::ComponentInstance) || entity.is_a?(Sketchup::Group)) && entity.parent.is_a?(Sketchup::ComponentDefinition)
-              if (entity.definition.name || '') =~ /tab|bac/i
+              if (entity.definition.name || '') =~ /tab|bacs-df|bac/i
                 inst = entity; inst_path_index = path.length - 1 - i; break
               end
             end

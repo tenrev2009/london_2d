@@ -1,6 +1,6 @@
 # Quick Duplicate Sub-Components Plugin for SketchUp
 # sub_component_duplicator.rb
-# Version 10.5 – Prise en compte des copies “Rayonnage#n” et “Rayonnage df#n” (sans espace)
+# Version 10.6 – Correction : Respect de l'orientation du parent (Correction coordonnées Locales/Globales)
 
 require 'sketchup.rb'
 require 'extensions.rb'
@@ -89,20 +89,26 @@ module London_2D
         begin
           @parent_inst.make_unique
 
-          t_child_global  = @hovered_instance.transformation
-          t_parent_global = @parent_inst.transformation
-          t_local         = t_parent_global.inverse * t_child_global
+          # --- CORRECTION MAJEURE ICI ---
+          # 1. Récupération de la transformation locale.
+          #    .transformation renvoie déjà les coordonnées par rapport au parent direct.
+          #    Pas besoin de calculs d'inverse complexes ici.
+          t_local = @hovered_instance.transformation
 
           old_dict = @hovered_instance.attribute_dictionary('dynamic_attributes', false)
 
           ents = @parent_inst.definition.entities
 
-          # --- Modification ici : on intègre la translation Z locale dès la création ---
+          # 2. Définition du décalage (Hauteur)
           height = 32.5.cm
-          # Transformation de translation dans le repère local du composant
           t_offset_local = Geom::Transformation.translation([0, 0, height])
-          # Concaténation pour position+orientation initiales + translation Z locale
-          t_with_offset = t_local * t_offset_local
+          
+          # 3. Calcul de la nouvelle position
+          #    Ordre de multiplication : t_offset * t_local
+          #    Cela signifie : "Appliquer le décalage dans le repère du PARENT, puis placer l'objet"
+          #    Cela garantit que l'objet monte le long de l'axe Z du meuble (Parent), 
+          #    même si la tablette elle-même est retournée ou tournée.
+          t_with_offset = t_offset_local * t_local
 
           new_inst = ents.add_instance(@hovered_instance.definition, t_with_offset)
           new_inst.make_unique
